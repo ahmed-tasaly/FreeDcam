@@ -62,9 +62,11 @@ import freed.cam.apis.camera2.parameters.modes.HistogramQcom;
 import freed.cam.apis.camera2.parameters.modes.JpegQualityModeApi2;
 import freed.cam.apis.camera2.parameters.modes.MFNR;
 import freed.cam.apis.camera2.parameters.modes.MeteringMode;
+import freed.cam.apis.camera2.parameters.modes.MtkAovModeApi2;
 import freed.cam.apis.camera2.parameters.modes.PictureFormatParameterApi2;
 import freed.cam.apis.camera2.parameters.modes.PictureSizeModeApi2;
 import freed.cam.apis.camera2.parameters.modes.RawSizeModeApi2;
+import freed.cam.apis.camera2.parameters.modes.SecondarySensorSizeModeApi2;
 import freed.cam.apis.camera2.parameters.modes.TemplateModeApi2;
 import freed.cam.apis.camera2.parameters.modes.VideoProfilesApi2;
 import freed.cam.apis.camera2.parameters.modes.XiaomiMfnr;
@@ -244,9 +246,8 @@ public class ParameterHandlerApi2 extends AbstractParameterHandler<Camera2>
         add(SettingKeys.TONEMAP_SET, new ToneMapChooser(settingsManager.getToneMapProfiles()));
         add(SettingKeys.M_ZOOM, new ZoomApi2(cameraUiWrapper));
 
-        //disable due not working
-        //if (settingsManager.get(SettingKeys.secondarySensorSize).isSupported())
-        //    add(SettingKeys.secondarySensorSize, new SecondarySensorSizeModeApi2(cameraUiWrapper));
+        if (settingsManager.get(SettingKeys.SECONDARY_SENSOR_SIZE).isSupported())
+            add(SettingKeys.SECONDARY_SENSOR_SIZE, new SecondarySensorSizeModeApi2(cameraUiWrapper));
 
         if (settingsManager.get(SettingKeys.RAW_SIZE).isSupported())
             add(SettingKeys.RAW_SIZE, new RawSizeModeApi2(cameraUiWrapper, SettingKeys.RAW_SIZE));
@@ -265,6 +266,8 @@ public class ParameterHandlerApi2 extends AbstractParameterHandler<Camera2>
 
         if (settingsManager.get(SettingKeys.HISTOGRAM_STATS_QCOM).isSupported())
             add(SettingKeys.HISTOGRAM_STATS_QCOM, new HistogramQcom(cameraUiWrapper,SettingKeys.HISTOGRAM_STATS_QCOM));
+        if(settingsManager.get(SettingKeys.MTK_AOV_MODE).isSupported())
+            add(SettingKeys.MTK_AOV_MODE,new MtkAovModeApi2(cameraUiWrapper,SettingKeys.MTK_AOV_MODE));
     }
 
     @Override

@@ -3,6 +3,7 @@ package freed.cam.apis.camera2.parameters.ae;
 import android.hardware.camera2.CameraCharacteristics;
 import android.hardware.camera2.CaptureRequest;
 import android.os.Build;
+import android.os.Handler;
 
 import androidx.annotation.RequiresApi;
 
@@ -22,14 +23,14 @@ import freed.cam.ui.themesample.handler.UserMessageHandler;
 import freed.gl.MeteringProcessor;
 import freed.settings.SettingKeys;
 import freed.settings.SettingsManager;
-import freed.utils.BackgroundHandlerThread;
+import freed.utils.SharedBackgroundHandlerPool;
 import freed.utils.Log;
 
 @RequiresApi(api = Build.VERSION_CODES.LOLLIPOP)
 public class FreedAeManger extends AeManagerCamera2 implements MeteringProcessor.MeteringEvent
 {
     private final String TAG = FreedAeManger.class.getSimpleName();
-    private final BackgroundHandlerThread backgroundHandlerThread;
+    Handler sharedCameraBackground;
     private final MeteringProcessor meteringProcessor;
     private final Camera2 cameraWrapperInterface;
 
@@ -41,6 +42,16 @@ public class FreedAeManger extends AeManagerCamera2 implements MeteringProcessor
     private long max_exposuretime;
     private int max_iso;
     private int min_iso;
+    // Last values actually sent to the camera — used to avoid calling
+    // setRepeatingRequest every frame when the AE loop computes the same values.
+    // Calling setRepeatingRequest on every frame stalls the camera pipeline
+    // on many Qualcomm devices, causing the preview to freeze.
+    private int lastSentIso = -1;
+    private long lastSentExposureTime = -1;
+    // Minimum delta to trigger a camera update (1/1000 s = 1000 ns)
+    private static final long EXPOSURE_CHANGE_THRESHOLD_NS = 1000;
+    // Minimum delta to trigger a camera update (1/30 of ISO step ≈ 3)
+    private static final int ISO_CHANGE_THRESHOLD = 3;
     //expecting there is only one aperture size.
     private float aperture;
     private float focal_length;
@@ -59,7 +70,7 @@ public class FreedAeManger extends AeManagerCamera2 implements MeteringProcessor
         this.userMessageHandler = userMessageHandler;
         this.settingsManager =settingsManager;
         aeMath = new AeMath();
-        backgroundHandlerThread = new BackgroundHandlerThread(TAG);
+        sharedCameraBackground = SharedBackgroundHandlerPool.getInstance().requestHandler(TAG);
         meteringProcessor = ActivityFreeDcamMain.histogramController().getMeteringProcessor();
         manualExposureTime.setViewState(AbstractParameter.ViewState.Visible);
         exposureCompensation.setViewState(AbstractParameter.ViewState.Visible);
@@ -86,20 +97,22 @@ public class FreedAeManger extends AeManagerCamera2 implements MeteringProcessor
         Log.d(TAG, "start");
         iso = 100;
         exposuretime = default_exposuretime;
+        lastSentIso = -1;
+        lastSentExposureTime = -1;
         min_exposuretime = cameraWrapperInterface.getCameraHolder().characteristics.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE).getLower();
         max_exposuretime = cameraWrapperInterface.getCameraHolder().characteristics.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE).getUpper();
         max_iso = cameraWrapperInterface.getCameraHolder().characteristics.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE).getUpper();
         min_iso = cameraWrapperInterface.getCameraHolder().characteristics.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE).getLower();
         aperture = cameraWrapperInterface.getCameraHolder().characteristics.get(CameraCharacteristics.LENS_INFO_AVAILABLE_APERTURES)[0];
         focal_length = cameraWrapperInterface.getCameraHolder().characteristics.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)[0];
-        backgroundHandlerThread.create();
+        // Thread already created via requestHandler in constructor, no additional create needed
         meteringProcessor.setMeteringEventListener(this);
 
     }
 
     public void stop()
     {
-        backgroundHandlerThread.destroy();
+        SharedBackgroundHandlerPool.getInstance().releaseHandler(TAG);
         meteringProcessor.setMeteringEventListener(null);
         Log.d(TAG, "stop");
     }
@@ -184,7 +197,7 @@ public class FreedAeManger extends AeManagerCamera2 implements MeteringProcessor
     public void onMeteringDataChanged(int[] meters) {
         if (!this.measureMeter.isWorking) {
             this.measureMeter.setMeter(meters);
-            backgroundHandlerThread.execute(measureMeter);
+            sharedCameraBackground.post(measureMeter);
         }
     }
 
@@ -193,7 +206,7 @@ public class FreedAeManger extends AeManagerCamera2 implements MeteringProcessor
         if (this.measureMeter.isWorking)
             return;
         measureMeter.addLuma(luma);
-        backgroundHandlerThread.execute(measureMeter);
+        sharedCameraBackground.post(measureMeter);
     }
 
     private final MeasureMeter measureMeter = new MeasureMeter();
@@ -383,12 +396,27 @@ public class FreedAeManger extends AeManagerCamera2 implements MeteringProcessor
         }
 
         private void setExposuretime(long valueToSet, boolean setToCamera) {
+            // Only send to camera if the value changed significantly — calling
+            // setRepeatingRequest every frame stalls the camera pipeline.
+            if (setToCamera && lastSentExposureTime >= 0
+                    && Math.abs(valueToSet - lastSentExposureTime) < EXPOSURE_CHANGE_THRESHOLD_NS) {
+                return;
+            }
             cameraWrapperInterface.captureSessionHandler.SetParameterRepeating(CaptureRequest.SENSOR_EXPOSURE_TIME, valueToSet,setToCamera);
+            if (setToCamera)
+                lastSentExposureTime = valueToSet;
         }
 
         private void setiso(int iso, boolean setToCam)
         {
+            // Only send to camera if the value changed significantly.
+            if (setToCam && lastSentIso > 0
+                    && Math.abs(iso - lastSentIso) < ISO_CHANGE_THRESHOLD) {
+                return;
+            }
             cameraWrapperInterface.captureSessionHandler.SetParameterRepeating(CaptureRequest.SENSOR_SENSITIVITY, iso,setToCam);
+            if (setToCam)
+                lastSentIso = iso;
         }
 
         private double expotimeToNano(double expotime)

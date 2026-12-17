@@ -4,6 +4,7 @@
 
 #include <jni.h>
 #include <stdlib.h>
+#include <string.h>
 #include <android/log.h>
 #include "../tiff/libtiff/tiffio.h"
 #define  LOG_TAG    "freedcam.RawToDngNative"
@@ -29,7 +30,7 @@ JNIEXPORT void JNICALL Java_freed_jni_DngStack_startStack(JNIEnv *env, jobject t
 {
     int stringCount = (*env).GetArrayLength(filesToStack);
     int width,height, outputcount;
-    const char * files[stringCount];
+    char **files = (char **) malloc(stringCount * sizeof(char *));
     const char * outfile =(*env).GetStringUTFChars( outputfile, NULL);
     unsigned short tmpPixel, bitdeep,bitdeeptemp;
     unsigned char * rawOutputData;
@@ -59,7 +60,10 @@ JNIEXPORT void JNICALL Java_freed_jni_DngStack_startStack(JNIEnv *env, jobject t
     LOGD("FilesToReadCount: %i", stringCount);
     for (int i=0; i<stringCount; i++) {
         jstring string = (jstring) (*env).GetObjectArrayElement(filesToStack, i);
-        files[i] = (*env).GetStringUTFChars( string, NULL);
+        const char *utf = (*env).GetStringUTFChars( string, NULL);
+        files[i] = strdup(utf);
+        (*env).ReleaseStringUTFChars(string, utf);
+        (*env).DeleteLocalRef(string);
     }
 
 
@@ -278,4 +282,9 @@ JNIEXPORT void JNICALL Java_freed_jni_DngStack_startStack(JNIEnv *env, jobject t
 
     TIFFClose(tif);
     delete[] rawOutputData;
+    (*env).ReleaseStringUTFChars(outputfile, outfile);
+    for (int i = 0; i < stringCount; i++) {
+        free(files[i]);
+    }
+    free(files);
 }

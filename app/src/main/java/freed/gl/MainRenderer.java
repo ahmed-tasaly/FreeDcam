@@ -17,7 +17,7 @@ import freed.gl.program.compute.AvgLumaComputeProgram;
 import freed.gl.program.compute.ClippingComputeProgram;
 import freed.gl.program.compute.FocusPeakComputeProgram;
 import freed.gl.program.compute.HistogramComputeProgram;
-import freed.gl.program.compute.WaveformComputeProgam;
+import freed.gl.program.compute.WaveformComputeProgram;
 import freed.gl.program.draw.OesProgram;
 import freed.gl.program.draw.PreviewProgram;
 import freed.gl.shader.Shader;
@@ -57,7 +57,7 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
     private final ClippingComputeProgram clippingComputeProgram;
     private final FocusPeakComputeProgram focusPeakComputeProgram;
     private final HistogramComputeProgram histogramComputeProgram;
-    private final WaveformComputeProgam waveformComputeProgam;
+    private final WaveformComputeProgram waveformComputeProgam;
     private final AvgLumaComputeProgram avgLumaComputeProgram;
 
     GLCameraTex cameraInputTextureHolder;
@@ -70,6 +70,31 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
     SharedStorageBufferObject histogramB_SSBO;
     SharedStorageBufferObject waveform_SSBO;
     SharedStorageBufferObject avgLuma_SSBO;
+
+    // Histogram/waveform readback is throttled: glMapBufferRange is a synchronous
+    // GPU→CPU readback that stalls the GL thread. Doing it every frame (30-60/s)
+    // starves the preview, especially on Mali GPUs. ~15/s is visually identical
+    // for a histogram/waveform overlay.
+    private static final long READBACK_INTERVAL_MS = 66; // ~15 Hz
+    private long lastReadbackMs = 0;
+    // Luma for custom AE is read every frame (small 1-int buffer, cheap readback)
+    // but we can also skip it on some frames — 30 Hz is enough for AE.
+    private long lastLumaMs = 0;
+    private static final long LUMA_INTERVAL_MS = 33; // ~30 Hz
+
+    // Pending histogram/waveform SSBO references from previous frame.
+    // The actual glMapBufferRange readback is deferred to the START of the next
+    // onDrawFrame, when the GPU has already finished the previous frame's compute
+    // shaders. This avoids the synchronous stall of glMapBufferRange happening
+    // in the same frame as the compute dispatch (which would force the GPU to
+    // finish the compute before returning).
+    private SharedStorageBufferObject mPendingHistR = null;
+    private SharedStorageBufferObject mPendingHistG = null;
+    private SharedStorageBufferObject mPendingHistB = null;
+    private SharedStorageBufferObject mPendingWaveform = null;
+    private boolean mHasPendingHistogram = false;
+    private boolean mHasPendingWaveform = false;
+
     int width;
     int height;
 
@@ -97,7 +122,7 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
         clippingComputeProgram = new ClippingComputeProgram(glesv);
         focusPeakComputeProgram = new FocusPeakComputeProgram(glesv);
         histogramComputeProgram = new HistogramComputeProgram(glesv);
-        waveformComputeProgam = new WaveformComputeProgam(glesv);
+        waveformComputeProgam = new WaveformComputeProgram(glesv);
         avgLumaComputeProgram = new AvgLumaComputeProgram(glesv);
     }
 
@@ -116,6 +141,37 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
 
     @RequiresApi(api = Build.VERSION_CODES.LOLLIPOP)
     public void onDrawFrame(GL10 unused) {
+        if (!mGLInit) {
+            // The EGL context / surface was torn down (onSurfaceDestroyed set
+            // mGLInit=false) but the GL render thread is still alive and has been
+            // re-requested. onSurfaceCreated is the *normal* place to re-init, but
+            // it does not always re-run after a surface destroy (e.g. when the
+            // GLSurfaceView is re-attached after a pause/background, or when
+            // changePreviewPostProcessing recreates the view on resume). If we just
+            // returned here (the old behaviour) the renderer would stay uninitialized
+            // FOREVER: every onDrawFrame bailed out, no frame was ever drawn, and the
+            // preview was permanently black with the watchdog firing continuously.
+            //
+            // Instead, re-initialize on the spot so the preview recovers on the next
+            // frame. createBuffers() recreates the FBOs/textures for the current
+            // EGL context; cameraInputTextureHolder.create() recreates the
+            // SurfaceTexture (which the camera is bound to); re-setting the frame
+            // available listener and firing onSurfaceTextureAvailable re-arms the
+            // camera so it pushes frames into the NEW SurfaceTexture.
+            Log.d(TAG, "onDrawFrame: mGLInit was false — re-initializing GL resources");
+            if (width > 0 && height > 0) {
+                createBuffers();
+                cameraInputTextureHolder.create(width, height);
+                cameraInputTextureHolder.getSurfaceTexture().setOnFrameAvailableListener(this);
+                mGLInit = true;
+                // Re-notify the camera layer that a (new) preview SurfaceTexture is
+                // available so it (re)binds the capture session to it. This is what
+                // makes the preview come back after a surface destroy/re-attach.
+                mView.fireOnSurfaceTextureAvailable(cameraInputTextureHolder.getSurfaceTexture(), width, height);
+            }
+            // If width/height are still 0 (surface not laid out yet), fall through to
+            // the normal early-return below — the next surfaceChanged will set them.
+        }
         if (!mGLInit) return;
         if (drawing) return;
 
@@ -131,38 +187,63 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
         }
         oesProgram.draw(cameraInputTextureHolder,oesFrameBuffer);
 
+        // Read back histogram/waveform SSBO data from the PREVIOUS frame's compute
+        // and send it to the controller. The readback (glMapBufferRange) happens
+        // HERE at the start of the frame, when the GPU has already finished the
+        // previous frame's compute shaders — no synchronous stall in the compute path.
+        if (mHasPendingHistogram && mPendingHistR != null) {
+            mView.getHistogramController().updateData(new HistogramData(
+                mPendingHistR.getHistogramChannel(),
+                mPendingHistG.getHistogramChannel(),
+                mPendingHistB.getHistogramChannel()
+            ));
+            mPendingHistR = mPendingHistG = mPendingHistB = null;
+            mHasPendingHistogram = false;
+        }
+        if (mHasPendingWaveform && mPendingWaveform != null) {
+            mView.getHistogramController().setWaveFormData(
+                mPendingWaveform.getHistogramChannel(), width, height/waveform_factor);
+            mPendingWaveform = null;
+            mHasPendingWaveform = false;
+        }
+
         if ((mView.getHistogramController().getMeteringProcessor() != null
                 && mView.getHistogramController().getMeteringProcessor().isMeteringEnabled())
                 || mView.getHistogramController().isEnabled())
         {
-            //draw
-            previewProgram.draw(oesFbTexture,processingBuffer1);
-            //custom ae
+            long now = System.currentTimeMillis();
+
+            //custom ae — luma readback is small (1 int) but still a GPU sync point;
+            // throttle to ~30 Hz to halve the number of sync stalls.
             if (mView.getHistogramController().getMeteringProcessor() != null
-                    && mView.getHistogramController().getMeteringProcessor().isMeteringEnabled()) {
+                    && mView.getHistogramController().getMeteringProcessor().isMeteringEnabled()
+                    && now - lastLumaMs >= LUMA_INTERVAL_MS) {
+                lastLumaMs = now;
                 avgLuma_SSBO.clearBuffer();
                 avgLumaComputeProgram.compute(width/16,height/16,oesFrameBuffer,avgLuma_SSBO);
                 int[] l = avgLuma_SSBO.getHistogramChannel();
-                float luma = (float)l[0] / 1000000f;
+                // divide by total pixel count once here (shader accumulates raw sum)
+                float luma = (float)l[0] / ((float)(width/16) * (float)(height/16) * 1000000f);
                 mView.getHistogramController().getMeteringProcessor().setLuma(luma);
             }
 
-            //histogram and waveform
-            if (mView.getHistogramController().isEnabled()) {
+            //histogram and waveform — compute for current frame; data consumed next frame (deferred readback).
+            // Throttle the compute+readback to ~15 Hz: glMapBufferRange is a synchronous
+            // GPU→CPU stall. Doing it every frame starves the preview on Mali GPUs.
+            if (mView.getHistogramController().isEnabled()
+                    && now - lastReadbackMs >= READBACK_INTERVAL_MS) {
+                lastReadbackMs = now;
                 histogramComputeProgram.computeFB(width/16,height/16,oesFrameBuffer,histogramR_SSBO,histogramG_SSBO,histogramB_SSBO);
-                int[] red = histogramR_SSBO.getHistogramChannel();
-                int[] green = histogramG_SSBO.getHistogramChannel();
-                int[] blue = histogramB_SSBO.getHistogramChannel();
-
-                HistogramData data = new HistogramData(red,green,blue);
-                mView.getHistogramController().updateData(data);
-                histogramR_SSBO.clearBuffer();
-                histogramG_SSBO.clearBuffer();
-                histogramB_SSBO.clearBuffer();
+                // Store SSBO references for deferred readback — the actual glMapBufferRange
+                // happens at the start of the NEXT frame when the GPU is idle.
+                mPendingHistR = histogramR_SSBO;
+                mPendingHistG = histogramG_SSBO;
+                mPendingHistB = histogramB_SSBO;
+                mHasPendingHistogram = true;
 
                 waveformComputeProgam.compute(width/64,height/waveform_factor,oesFrameBuffer,waveform_SSBO);
-                int[] wave = waveform_SSBO.getHistogramChannel();
-                mView.getHistogramController().setWaveFormData(wave, width, height/waveform_factor);
+                mPendingWaveform = waveform_SSBO;
+                mHasPendingWaveform = true;
             }
         }
 
@@ -192,11 +273,15 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
                 break;
         }
 
-        if (clippingComputeProgram.getFloat_position() <= 1000)
-            clippingComputeProgram.setFloat_position(clippingComputeProgram.getFloat_position() +1);
-        else
-            clippingComputeProgram.setFloat_position(0);
+        // only animate zebra pattern when zebra mode is active
+        if (processors == GLPreview.PreviewProcessors.Zebra || processors == GLPreview.PreviewProcessors.FocusPeak_Zebra) {
+            if (clippingComputeProgram.getFloat_position() <= 1000)
+                clippingComputeProgram.setFloat_position(clippingComputeProgram.getFloat_position() +1);
+            else
+                clippingComputeProgram.setFloat_position(0);
+        }
         drawing = false;
+        mView.onFrameDrawn();
     }
 
     @Override
@@ -263,18 +348,27 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
         Log.d(TAG, "onSurface changed " +width + "/" + height);
         this.width = width;
         this.height = height;
-        if (drawing) {
-            try {
-                Thread.sleep(1);
-            } catch (InterruptedException e) {
-                e.printStackTrace();
-            }
-        }
         closeBuffers();
         createBuffers();
         if (mView.getHistogramController().getMeteringProcessor() != null)
             mView.getHistogramController().getMeteringProcessor().setSize(width,height);
         GLES30.glViewport(0, 0, width, height);
+    }
+
+    public void onSurfaceDestroyed() {
+        Log.d(TAG, "onSurface destroyed");
+        // Reset GL state so a re-created surface starts clean. Without this, mGLInit
+        // stays true and stale buffer/texture ids can be used after the EGL context
+        // is torn down, causing a crash or a frozen preview on the next attach.
+        mGLInit = false;
+        mUpdateST = false;
+        drawing = false;
+        mHasPendingHistogram = false;
+        mHasPendingWaveform = false;
+        mPendingHistR = mPendingHistG = mPendingHistB = null;
+        mPendingWaveform = null;
+        lastReadbackMs = 0;
+        lastLumaMs = 0;
     }
 
 
@@ -296,8 +390,7 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
         return focusPeakComputeProgram;
     }
 
-    public ClippingComputeProgram getClippingProgram()
-    {
+    public ClippingComputeProgram getClippingProgram() {
         return clippingComputeProgram;
     }
 
@@ -310,10 +403,12 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
 
     }
 
-    public WaveformComputeProgam getWaveFormRGBProgram() {
+    public WaveformComputeProgram getWaveFormRGBProgram() {
         return waveformComputeProgam;
     }
 
-
+    public GLPreview.PreviewProcessors getProcessors() {
+        return processors;
+    }
 
 }
